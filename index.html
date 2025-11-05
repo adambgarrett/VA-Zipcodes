@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Virginia ZIP Forecast Map</title>
+<link rel="preconnect" href="https://unpkg.com">
+<script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+:root { --green:#0a7b0a; --red:#c22; --muted:#6b7280; }
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; color:#111827; }
+header { padding:14px 16px; border-bottom:1px solid #e5e7eb; background:#fafafa; display:grid; gap:6px; }
+h1 { margin:0; font-size:18px; }
+.muted { color:var(--muted); }
+.toolbar { display:grid; grid-template-columns: repeat(auto-fit,minmax(220px,1fr)); gap:10px; padding:10px 16px; border-bottom:1px solid #e5e7eb; background:#fff; }
+.card { background:#fff; border:1px solid #e5e7eb; border-radius:12px; padding:10px; }
+label { display:block; font-size:12px; color:#374151; margin-bottom:6px; }
+select, input[type=text], button { width:100%; font:14px/1.4 inherit; }
+.btn { padding:8px 10px; border:1px solid #d1d5db; background:#fff; border-radius:8px; cursor:pointer; }
+.btn:hover { background:#f3f4f6; }
+#map { height:78vh; width:100%; border-top:1px solid #e5e7eb; }
+.legend {
+  position:absolute; z-index:1000; right:12px; bottom:12px;
+  background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:10px; font-size:12px; width:260px;
+  box-shadow: 0 1px 3px rgba(0,0,0,.05);
+}
+.legend .grad { height:12px; border-radius:6px; margin:6px 0; background: linear-gradient(90deg, var(--red), #ffffff, var(--green)); }
+.legend .ticks { display:flex; justify-content:space-between; color:#374151; }
+.legend .ticks span { font-variant-numeric: tabular-nums; }
+.legend .muted { font-size:11px; color:#6b7280; }
+.range-card { display:flex; flex-direction:column; gap:8px; }
+.range-wrap { position:relative; height:34px; }
+.range-wrap input[type="range"] {
+  position:absolute; inset:0; margin:0; pointer-events:none; background:transparent; -webkit-appearance:none; appearance:none;
+}
+.range-wrap input[type="range"]::-webkit-slider-runnable-track { height:8px; border-radius:999px; background:#e5e7eb; }
+.range-wrap input[type="range"]::-moz-range-track { height:8px; border-radius:999px; background:#e5e7eb; }
+.range-wrap input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance:none; appearance:none; pointer-events:auto;
+  width:18px; height:18px; border-radius:50%; border:1px solid #374151; background:#fff; margin-top:-5px;
+}
+.range-wrap input[type="range"]::-moz-range-thumb {
+  pointer-events:auto; width:18px; height:18px; border-radius:50%; border:1px solid #374151; background:#fff;
+}
+.slider-track { position:absolute; height:8px; background:#111827; opacity:.25; border-radius:999px; left:0; right:0; top:50%; transform:translateY(-50%); }
+.slider-minmax { font-size:12px; color:#374151; }
+.badge {
+  position:absolute; z-index:1000; left:12px; top:12px;
+  background:#fff; border:1px solid #e5e7eb; border-radius:999px; padding:8px 12px; display:flex; align-items:center; gap:8px;
+  box-shadow:0 1px 3px rgba(0,0,0,.05); font-weight:600;
+}
+.badge-dot { width:10px; height:10px; border-radius:50%; display:inline-block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Virginia ZIP — 1-Year % Change</h1>
+  <div class="muted">Loads your ZIP CSV + VA ZIP polygons. Colors rescale to the data and to your slider.</div>
+  <div id="status" class="muted">Loading…</div>
+</header>
+
+<section class="toolbar">
+  <div class="card">
+    <label for="dateSelect">Target date column</label>
+    <select id="dateSelect"></select>
+    <div class="muted">Pick a forecast column (YYYY / YYYY-MM / YYYY-MM-DD)</div>
+  </div>
+  <div class="card range-card">
+    <label>Filter by 1-yr % range</label>
+    <div class="range-wrap">
+      <div class="slider-track" id="sliderTrack"></div>
+      <input type="range" id="rangeMin" step="0.1" value="0">
+      <input type="range" id="rangeMax" step="0.1" value="0">
+    </div>
+    <div class="slider-minmax">Range: <span id="rangeLabel">—</span></div>
+    <button id="reset" class="btn">Reset</button>
+  </div>
+</section>
+
+<div id="map"></div>
+<div class="badge"><span class="badge-dot" id="badgeDot"></span><span id="badgeText">Median ZIP value: —</span></div>
+<div class="legend" id="legend">
+  <div><strong>ZIP 1-year % change</strong></div>
+  <div class="grad" id="legendGrad"></div>
+  <div class="ticks"><span id="tickMin">—</span><span id="tickZero">0%</span><span id="tickMax">—</span></div>
+  <div class="muted">Red = decline, Green = growth. Out-of-range ZIPs are dim.</div>
+</div>
+
+<script>
+const CSV_URL = "data/va_zip.csv"; // ← rename your ZIP CSV to this simple name
+const GEO_URL = "data/ZipCodesVA.geojson";
+
+const statusEl = document.getElementById('status');
+const dateSelect = document.getElementById('dateSelect');
+const rangeMin = document.getElementById('rangeMin');
+const rangeMax = document.getElementById('rangeMax');
+const sliderTrack = document.getElementById('sliderTrack');
+const rangeLabel = document.getElementById('rangeLabel');
+const legendGrad = document.getElementById('legendGrad');
+const tickMin = document.getElementById('tickMin');
+const tickZero = document.getElementById('tickZero');
+const tickMax = document.getElementById('tickMax');
+const badgeDot = document.getElementById('badgeDot');
+const badgeText = document.getElementById('badgeText');
+
+let zipData = new Map(); // key: ZIP (5-digit), value: { dateKey:value, ... }
+let zipFieldCsv = null, zipFieldGeo = null;
+let dateCols = [];
+let currentDateKey = null;
+let map, layer;
+
+// utils
+const normZip = z => String(z??'').trim().padStart(5,'0').slice(0,5);
+const toDate = s => {
+  const m = String(s||'').match(/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/);
+  if (!m) return NaN;
+  const [_,Y,M='01',D='01']=m; return new Date(+Y, +M-1, +D);
+};
+const detectDateColumns = cols => cols.filter(h => /^\d{4}(?:-\d{2})?(?:-\d{2})?$/.test(h)).sort((a,b)=>toDate(a)-toDate(b));
+
+function lerp(a,b,t){ return a + (b-a)*t; }
+function rgb(r,g,b){ return `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`; }
+function colorScale(val, lo, hi){
+  if (!Number.isFinite(val)) return '#bbb';
+  const span = hi - lo || 1;
+  let zeroPos;
+  if (lo <= 0 && 0 <= hi) zeroPos = (0 - lo) / span;
+  else zeroPos = 0.5;
+  const R=[194,34,34], W=[255,255,255], G=[10,123,10];
+  const t = (val - lo) / span;
+  if (t <= zeroPos){
+    const u = t / (zeroPos || 1e-6);
+    return rgb(lerp(R[0],W[0],u), lerp(R[1],W[1],u), lerp(R[2],W[2],u));
+  } else {
+    const u = (t - zeroPos) / ((1-zeroPos) || 1e-6);
+    return rgb(lerp(W[0],G[0],u), lerp(W[1],G[1],u), lerp(W[2],G[2],u));
+  }
+}
+function updateLegend(lo, hi){
+  const span = hi - lo || 1;
+  const zeroPos = (lo <= 0 && 0 <= hi) ? ((0 - lo) / span)*100 : 50;
+  legendGrad.style.background = `linear-gradient(90deg, var(--red) 0%, #ffffff ${zeroPos}%, var(--green) 100%)`;
+  tickMin.textContent = `${lo.toFixed(1)}%`;
+  tickZero.textContent = (lo <= 0 && 0 <= hi) ? `0%` : `${((lo+hi)/2).toFixed(1)}%`;
+  tickMax.textContent = `${hi.toFixed(1)}%`;
+}
+function syncSlider(which){
+  let lo = Number(rangeMin.value), hi = Number(rangeMax.value);
+  if (which==='min' && lo > hi) { hi = lo; rangeMax.value = hi; }
+  if (which==='max' && hi < lo) { lo = hi; rangeMin.value = lo; }
+  const left  = ((lo - Number(rangeMin.min)) / (Number(rangeMax.max) - Number(rangeMin.min))) * 100;
+  const right = 100 - ((hi - Number(rangeMin.min)) / (Number(rangeMax.max) - Number(rangeMin.min))) * 100;
+  sliderTrack.style.left  = left + '%';
+  sliderTrack.style.right = right + '%';
+  rangeLabel.textContent = `${lo.toFixed(1)}% → ${hi.toFixed(1)}%`;
+  updateLegend(lo, hi);
+  restyle();
+}
+function setRangeBounds(lo, hi){
+  rangeMin.min = lo; rangeMax.max = hi;
+  rangeMin.value = lo; rangeMax.value = hi;
+  sliderTrack.style.left = '0%'; sliderTrack.style.right = '0%';
+  rangeLabel.textContent = `${lo.toFixed(1)}% → ${hi.toFixed(1)}%`;
+  updateLegend(lo, hi);
+}
+function median(arr){
+  const a=arr.filter(Number.isFinite).slice().sort((x,y)=>x-y);
+  if (!a.length) return NaN;
+  const m=Math.floor(a.length/2);
+  return (a.length%2)?a[m]:(a[m-1]+a[m])/2;
+}
+
+// data ingest
+async function loadCsv(){
+  statusEl.textContent='Loading ZIP CSV…';
+  const txt = await fetch(CSV_URL, {cache:'no-store'}).then(r=>r.text());
+  const parsed = Papa.parse(txt, {header:true, dynamicTyping:true, skipEmptyLines:true});
+  const rows = parsed.data;
+  const headers = parsed.meta.fields || Object.keys(rows[0]||{});
+  // detect fields
+  const zipCandidates = headers.filter(h => /^(zip|zipcode|postal|zcta|RegionName)$/i.test(h));
+  zipFieldCsv = zipCandidates[0] || 'RegionName';
+  dateCols = headers.filter(h => /^\d{4}(?:-\d{2})?(?:-\d{2})?$/.test(h)).sort((a,b)=>new Date(a)-new Date(b));
+  currentDateKey = dateCols.at(-1);
+  dateSelect.innerHTML = dateCols.map(c=>`<option value="${c}">${c}</option>`).join('');
+  dateSelect.value = currentDateKey;
+  zipData.clear();
+  for(const r of rows){
+    const key = normZip(r[zipFieldCsv]);
+    if (!key) continue;
+    const rec = zipData.get(key) || {};
+    for(const c of dateCols){
+      const v = Number(r[c]);
+      if (Number.isFinite(v)) rec[c] = v;
+    }
+    zipData.set(key, rec);
+  }
+}
+async function loadGeo(){
+  statusEl.textContent='Loading ZIP polygons…';
+  const geo = await fetch(GEO_URL, {cache:'no-store'}).then(r=>r.json());
+  const props = (geo.features[0] && geo.features[0].properties) || {};
+  const keys = Object.keys(props);
+  const zipCandidates = keys.filter(k => /(zip|zipcode|postal|zcta)/i.test(k));
+  zipFieldGeo = zipCandidates[0] || keys[0];
+  map = L.map('map').setView([37.5,-78.8], 7);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:12, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+  layer = L.geoJSON(geo,{
+    style: feature => {
+      const zip = normZip(feature.properties[zipFieldGeo]);
+      const rec = zipData.get(zip) || {};
+      const v = Number(rec[currentDateKey]);
+      const lo = Number(rangeMin.value), hi = Number(rangeMax.value);
+      const inRange = Number.isFinite(v) && v>=lo && v<=hi;
+      return {color:'#333', weight:0.3, fillOpacity: inRange?0.75:0.12, fillColor: colorScale(v, lo, hi)};
+    },
+    onEachFeature: (feature, layer) => {
+      const zip = normZip(feature.properties[zipFieldGeo]);
+      layer.bindTooltip(()=>{
+        const rec = zipData.get(zip) || {};
+        const v = Number(rec[currentDateKey]);
+        const val = Number.isFinite(v) ? v.toFixed(1)+'%' : 'no data';
+        return `ZIP ${zip} — ${val}`;
+      }, {sticky:true});
+    }
+  }).addTo(map);
+  setTimeout(()=>map.fitBounds(layer.getBounds(), {padding:[20,20]}), 250);
+}
+function restyle(){ if(layer) layer.setStyle(()=>({})); 
+  const lo = Number(rangeMin.value), hi = Number(rangeMax.value);
+  const vals = [];
+  zipData.forEach(rec => { const v = Number(rec[currentDateKey]); if(Number.isFinite(v)) vals.push(v); });
+  const med = median(vals);
+  if(Number.isFinite(med)){
+    badgeText.textContent = `Median ZIP value: ${med.toFixed(1)}%`;
+    const c = colorScale(med, lo, hi);
+    badgeDot.style.background = c;
+  }else{
+    badgeText.textContent = `Median ZIP value: —`; badgeDot.style.background = '#bbb';
+  }
+}
+dateSelect.addEventListener('change', ()=>{
+  currentDateKey = dateSelect.value;
+  const vals = [];
+  zipData.forEach(rec => { const v = Number(rec[currentDateKey]); if(Number.isFinite(v)) vals.push(v); });
+  const lo = Math.floor(Math.min(...vals)*10)/10, hi = Math.ceil(Math.max(...vals)*10)/10;
+  setRangeBounds(lo, hi);
+  restyle();
+});
+rangeMin.addEventListener('input', ()=>syncSlider('min'));
+rangeMax.addEventListener('input', ()=>syncSlider('max'));
+document.getElementById('reset').addEventListener('click', ()=>{
+  const vals = [];
+  zipData.forEach(rec => { const v = Number(rec[currentDateKey]); if(Number.isFinite(v)) vals.push(v); });
+  const lo = Math.floor(Math.min(...vals)*10)/10, hi = Math.ceil(Math.max(...vals)*10)/10;
+  setRangeBounds(lo, hi);
+  restyle();
+});
+(async function(){
+  try{
+    await loadCsv();
+    await loadGeo();
+    const vals = [];
+    zipData.forEach(rec => { const v = Number(rec[currentDateKey]); if(Number.isFinite(v)) vals.push(v); });
+    const lo = Math.floor(Math.min(...vals)*10)/10, hi = Math.ceil(Math.max(...vals)*10)/10;
+    setRangeBounds(lo, hi);
+    restyle();
+    statusEl.textContent='Ready.';
+  }catch(e){
+    console.error(e); statusEl.textContent='Failed to load data. Check console and data file names.';
+  }
+})();
+</script>
+<script>
+async function showLastUpdated() {
+  try {
+    const response = await fetch('data/va_zip.csv', { cache: 'no-store' });
+    const csvText = await response.text();
+    const lastModified = response.headers.get('Last-Modified');
+
+    // compute average % change from CSV
+    const rows = csvText.trim().split('\n').slice(1);
+    const values = rows
+      .map(r => parseFloat(r.split(',').pop()))
+      .filter(v => !isNaN(v));
+    const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+
+    // derive dynamic color (green↔white↔red) with safety clamp
+const clamp = (v) => Math.max(0, Math.min(255, v));
+const color = avg > 0
+  ? `rgb(${clamp(255 - avg * 8)},255,${clamp(255 - avg * 8)})`
+  : `rgb(255,${clamp(255 + avg * 8)},${clamp(255 + avg * 8)})`;
+
+    // choose date string
+    const date = lastModified
+      ? new Date(lastModified).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+      : '(unknown)';
+
+    // create footer
+    const footer = document.createElement('div');
+    footer.textContent = `Last updated: ${date}`;
+    footer.style.position = 'fixed';
+    footer.style.bottom = '10px';
+    footer.style.right = '10px';
+    footer.style.padding = '6px 10px';
+    footer.style.background = 'rgba(255,255,255,0.9)';
+    footer.style.borderRadius = '8px';
+    footer.style.fontSize = '14px';
+    footer.style.color = color;
+    footer.style.boxShadow = '0 0 4px rgba(0,0,0,0.2)';
+    footer.className = 'footer-last-updated';
+    document.body.appendChild(footer);
+  } catch (e) {
+    console.error('Failed to load or parse CSV:', e);
+  }
+}
+showLastUpdated();
+</script>
+
+<style>
+/* hide footer on small screens */
+@media (max-width: 600px) {
+  .footer-last-updated {
+    display: none;
+  }
+}
+</style>
+
+</body>
+</html>
